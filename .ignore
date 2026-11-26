@@ -7,6 +7,8 @@
 
 # 构建环境与产物
 04-正式发行版/.venv-build/
+**/.venv/
+**/venv/
 04-正式发行版/全功能整合包2.7/game_modifier/build/
 04-正式发行版/全功能整合包2.7/game_modifier/build_release/
 04-正式发行版/全功能整合包2.7/game_modifier/dist_release/
@@ -43,7 +45,8 @@
 # 作者自用整理，AI 不需要阅读
 类关系分析/
 
-# 临时文件
+# 临时文件 / 本地个人笔记
 .dsh-tmp-dis/
+开发上手-我的分支.md
 **/__pycache__/
 *.pyc
