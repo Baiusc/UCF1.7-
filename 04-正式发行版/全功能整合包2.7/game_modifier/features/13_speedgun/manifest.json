@@ -5,7 +5,7 @@
     "category":  "weapon",
     "tab":  "weapon_tab",
     "order":  90,
-    "desc":  "射速 1.0x ~ 10.0x · 全枪型生效 · 连狙：半自动 → 全自动 · 狙击镜常开 · 后坐力清零 + 扩散归零",
+    "desc":  "射速 1.0x ~ 10.0x · 半自动 → 全自动 · 后坐力清零 · 可限定只改狙击枪 · 盲狙不扩散且显示准星",
     "script":  "script.js",
     "layout":  {
                    "card_type":  "simple",
@@ -26,10 +26,26 @@
                          "max":  10.0,
                          "step":  0.1,
                          "default":  10.0
+                     },
+                     {
+                         "type":  "switch",
+                         "action":  "setConfig",
+                         "key":  "sniper_only",
+                         "label":  "只改狙击枪",
+                         "default":  false
+                     },
+                     {
+                         "type":  "switch",
+                         "action":  "setConfig",
+                         "key":  "blind_no_spread",
+                         "label":  "盲狙不扩散且显示准星",
+                         "default":  false
                      }
                  ],
     "config":  {
-                   "fire_rate":  10.0
+                   "fire_rate":  10.0,
+                   "sniper_only":  false,
+                   "blind_no_spread":  false
                },
     "rpc":  [
                 "enable",
@@ -49,11 +65,16 @@
                        "switch":  "speedgun_switch",
                        "slider_var":  "speedgun_rate_var",
                        "slider_slider":  "speedgun_rate_slider",
-                       "slider_label":  "speedgun_rate_label"
+                       "slider_label":  "speedgun_rate_label",
+                       "sniper_only_var":  "speedgun_sniper_only_var",
+                       "blind_no_spread_var":  "speedgun_blind_no_spread_var"
                    },
     "ui_text":  {
                     "lines":  [
-                                  "射速 1.0x ~ 10.0x · 全枪型生效 · 连狙：半自动 → 全自动 · 狙击镜常开 · 后坐力清零 + 扩散归零"
+                                  "射速 1.0x ~ 10.0x · 半自动 → 全自动 · 后坐力清零 + 扩散归零",
+                                  "只改狙击枪：开启后射速数值只作用于狙击枪，其他枪型完全按原版运行。",
+                                  "盲狙不扩散且显示准星：狙击枪弹道不再随机扩散，准星保持显示（不改准星尺寸来源）。",
+                                  "狙击枪保持武器原有开镜特性：巴雷特开镜开一枪仍会强制关镜再拉栓。"
                               ]
                },
     "runtime":  {

@@ -1,105 +1,70 @@
+"""射速变快 / 连狙 —— 功能卡片。
+
+默认卡片（总开关 + 射速滑块）由 card_builder 生成，本文件在卡片底部补两行配置开关：
+
+    只改狙击枪            -> 射速数值只作用于狙击枪，其他枪型完全按原版运行。
+    盲狙不扩散且显示准星   -> 狙击枪不开镜时弹道不随机扩散，并在屏幕中心显示准星。
+
+开关状态写进 config，由脚本侧按枪型 / 开镜状态分流；本文件只负责 UI 与 callbacks，
+不直接操作 Frida。
+"""
+
 import customtkinter as ctk
 
-
-def _control(manifest, control_type=None, key=None):
-    for item in manifest.get("controls", []):
-        if control_type and item.get("type") != control_type:
-            continue
-        if key and item.get("key") != key:
-            continue
-        return item
-    return {}
+# (config key, 开关文案, 默认值)
+TOGGLE_CONTROLS = (
+    ("sniper_only", "只改狙击枪（其他枪型保持原版）", False),
+    ("blind_no_spread", "盲狙不扩散且显示准星", False),
+)
 
 
-def _steps(control):
-    minimum = float(control.get("min", 1.0))
-    maximum = float(control.get("max", 10.0))
-    step = float(control.get("step", 0.1))
-    return int(round((maximum - minimum) / step)) if step > 0 else 100
-
-
-def build_card(scroll, manifest, row, col, colspan, callbacks, card_builder):
+def build_card(parent, manifest, row, col, colspan, callbacks, card_builder):
     feature_id = manifest["feature_id"]
     handles = manifest.get("ui_handles", {})
-    slider_control = _control(manifest, "slider", "fire_rate")
-    lines = manifest.get("ui_text", {}).get("lines", [manifest.get("desc", "")])
+    config = manifest.get("config") or {}
 
-    frame = ctk.CTkFrame(
-        scroll,
-        corner_radius=6,
-        fg_color="transparent",
-        border_width=1,
-        border_color="#4b5563",
+    slider_control = next(
+        (item for item in manifest.get("controls", []) if item.get("type") == "slider"),
+        {},
     )
-    frame.grid(row=row, column=col, columnspan=colspan, sticky="nsew", padx=3, pady=3)
-
-    top = ctk.CTkFrame(frame, fg_color="transparent")
-    top.pack(fill="x", padx=8, pady=(6, 0))
-    ctk.CTkLabel(
-        top,
-        text=manifest["display_name"],
-        font=("Microsoft YaHei", 15, "bold"),
-        text_color=manifest.get("layout", {}).get("title_color", "#e0e0e0"),
-    ).pack(side="left", padx=4)
-    switch = ctk.CTkSwitch(
-        top,
-        text="",
-        font=("Microsoft YaHei", 12),
-        width=50,
-        command=lambda: callbacks["toggle"](feature_id),
+    slider_key = slider_control.get("key", "fire_rate")
+    slider_var = ctk.DoubleVar(value=float(slider_control.get("default", 10.0)))
+    slider_range = (
+        float(slider_control.get("min", 1.0)),
+        float(slider_control.get("max", 10.0)),
     )
-    switch.pack(side="right", padx=6)
 
-    ctk.CTkLabel(
-        frame,
-        text="\n".join(lines),
-        text_color="#a0a0a0",
-        font=("Microsoft YaHei", 12),
-        wraplength=280 * colspan,
-        justify="left",
-        anchor="w",
-    ).pack(fill="x", padx=10, pady=(4, 8))
-
-    slider_row = ctk.CTkFrame(frame, fg_color="transparent")
-    slider_row.pack(fill="x", padx=12, pady=(2, 8))
-    slider_row.grid_columnconfigure(1, weight=1)
-
-    ctk.CTkLabel(
-        slider_row,
-        text=slider_control.get("label", "射速倍率"),
-        font=("Microsoft YaHei", 12),
-        text_color="#e0e0e0",
-    ).grid(row=0, column=0, sticky="w", padx=(0, 8))
-
-    value_label = ctk.CTkLabel(
-        slider_row,
-        text=f"{float(slider_control.get('default', 10.0)):.1f}x",
-        font=("Microsoft YaHei", 11),
-        text_color="#e0e0e0",
-        width=28,
+    frame, switch, label = card_builder.make_feature_card(
+        parent,
+        row,
+        col,
+        colspan,
+        manifest,
+        slider_callback=lambda value: callbacks["set_config"](
+            feature_id, slider_key, value
+        ),
+        slider_var=slider_var,
+        slider_range=slider_range,
+        title_color=manifest.get("layout", {}).get("title_color"),
     )
-    value_label.grid(row=0, column=2, sticky="e", padx=(8, 0))
 
-    var = ctk.DoubleVar(value=float(slider_control.get("default", 10.0)))
-
-    def on_change(value):
-        numeric = round(float(value), 1)
-        value_label.configure(text=f"{numeric:.1f}x")
-        callbacks["set_config"](feature_id, "fire_rate", numeric)
-
-    slider = ctk.CTkSlider(
-        slider_row,
-        from_=float(slider_control.get("min", 1.0)),
-        to=float(slider_control.get("max", 10.0)),
-        number_of_steps=_steps(slider_control),
-        variable=var,
-        command=on_change,
-    )
-    slider.grid(row=0, column=1, sticky="ew", padx=4)
-
-    return {
-        handles.get("switch", "speedgun_switch"): switch,
-        handles.get("slider_var", "speedgun_rate_var"): var,
-        handles.get("slider_slider", "speedgun_rate_slider"): slider,
-        handles.get("slider_label", "speedgun_rate_label"): value_label,
+    result = {
+        handles.get("switch", f"{feature_id}_switch"): switch,
+        handles.get("slider_var", f"{feature_id}_rate_var"): slider_var,
+        handles.get("slider_label", f"{feature_id}_rate_label"): label,
     }
+
+    for key, text, default in TOGGLE_CONTROLS:
+        var = ctk.BooleanVar(value=bool(config.get(key, default)))
+        ctk.CTkSwitch(
+            frame,
+            text=text,
+            variable=var,
+            font=("Microsoft YaHei", 12),
+            command=lambda k=key, v=var: callbacks["set_config"](
+                feature_id, k, bool(v.get())
+            ),
+        ).pack(fill="x", padx=12, pady=(0, 8))
+        result[handles.get(f"{key}_var", f"{feature_id}_{key}_var")] = var
+
+    return result

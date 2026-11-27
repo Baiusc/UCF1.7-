@@ -6,4 +6,4 @@ class SpeedGunFeature(PluginFeatureBase):
     js_filename = '13-fire_rate_auto_sniper.js'
     name = '射速变快+连狙'
     category = 'weapon'
-    desc = '射速10倍 | 半自动→全自动 | 狙击镜常开 | 后坐力清零'
+    desc = '射速1~10倍 | 半自动→全自动 | 后坐力清零 | 可限定只改狙击枪'

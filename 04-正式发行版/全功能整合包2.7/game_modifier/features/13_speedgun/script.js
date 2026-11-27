@@ -80,7 +80,8 @@ function registerCleanup(callback) {
 }
 
 // speed_gun.js - 射速变快 + 连狙 — 终极武器修改
-// 10个Hook点：射速滑块(间隔闸门+FireSpeed动画参数双控) + 半自动→全自动 + 狙击镜不关闭 + RPG特殊处理 + 后坐力清零 + 扩散归零
+// Hook点：射速滑块(间隔闸门+FireSpeed动画参数双控) + 半自动→全自动 + 狙击镜不关闭 + RPG特殊处理
+//         + 后坐力清零 + 盲狙扩散归零（只清 GetShootRay 期间的扩散源）+ 盲狙准星点亮
 
 modules.speedgun = (function() {
   // ===== 配置与运行状态 =====
@@ -90,16 +91,38 @@ modules.speedgun = (function() {
   //   重写为 lastShootTime(+0xFC) + base * ((11-fireRate)/10)^1.7（幂曲线，加速度越来越快；
   //   M=1→原速，M=9≈×0.065，M=10≈×0.019，狙击 1.5s→0.03s）。绝对值写入，半自动枪 RPM=0
   //   时游戏会写 +Inf 必须覆盖，否则永久锁死。base：全自动枪取 60/shotsPerMinute（只读）；
-  //   半自动/狙击枪 RPM=0——其原版节拍器是"正式开火动画挡下一发"，已被连狙(清 isSemiGun
-  //   → 走 PlayTempAnim 临时动画)绕过，故按武器类型补基准节奏（下方两个常量，可调）；
-  // ②开火动画速度 realData+0xD0 fireAnimMultiplier = fireRate，并每发调 WPN_Gun.AnimSpeedSetting
-  //   (游戏原生函数 → CFAnimator.SetFloat("FireSpeed", M)，只缩放开火动画，非全局动画器倍率)。
+  //   半自动枪 RPM=0，按武器类型补基准节奏（下方两个常量，可调）。狙击枪例外：闸门写 0 放行，
+  //   改由"正式拉栓动画"节流，否则闸门时长会和动画时长叠加成双倍间隔；
+  // ②开火动画速度 realData+0xD0 fireAnimMultiplier：全自动枪 = fireRate；狙击枪 = base/间隔
+  //   并封顶 ANIM_MAX_SNIPER（拉栓动画是狙击枪唯一的射速节拍器，倍率过高就看不清动画），
+  //   每发再调 WPN_Gun.AnimSpeedSetting（游戏原生 → CFAnimator.SetFloat("FireSpeed", 倍率)）。
   // 默认 10.0 对齐原极速行为。
   var fireRate = 10.0;
   // 半自动/狙击枪(RPM=0)的基准射击间隔（秒）：狙击≈拉栓节奏，其余半自动≈手枪节奏。
   // M=1 时按此节奏连发（再经幂曲线缩放）；实测偏快/偏慢直接调这两个常量。
   var SEMI_BASE_SNIPER = 1.5;
   var SEMI_BASE_DEFAULT = 0.25;
+  // 狙击枪开火(拉栓)动画的最大加速倍率。真实数据 fireAnimMultiplier(+0xD0) 若直接等于 fireRate，
+  // 拉栓动画会被加速 10 倍（巴雷特 1.5s → 0.15s），肉眼看就是"动画没了"，枪口烟雾/粒子阶段也一并消失。
+  // 所以狙击枪改为"动画倍率与射击间隔精确匹配"，并在这里封顶：
+  //   3.0 → 1.5s 拉栓按 0.5s 播完，拉栓、枪口上跳、冒烟都看得见；
+  //   调大 = 更快但更看不清，调小 = 更清楚但更慢。
+  var ANIM_MAX_SNIPER = 3.0;
+  // 「只改狙击枪」：true 时非狙击枪（WeaponClass != 1）完全按原版运行——
+  // 不清 isSemiGun、不写闸门、不改动画倍率、不清后坐力/扩散，等于本功能对它们不存在。
+  var sniperOnly = false;
+  // 当前正在开火的武器是否狙击枪（Recoil Hook 不携带武器指针，只能靠这个状态判断）。
+  var activeWeaponSniper = false;
+  // 当前武器是否处于开镜状态（WPN_Gun+0x124 zoomIndex > 0）。
+  var activeWeaponZoomed = false;
+  // 「盲狙不扩散且显示准星」：只在 GetShootRay 期间把扩散源临时清零（弹道归零），
+  // 并保证 HUD 准星可见。绝不改 Recoil.GetCurrentPerturb 的返回值——它只决定准星尺寸。
+  var blindNoSpread = false;
+  // HUD_Crosshair 状态：当前准星武器是否狙击枪 / HUD_Crosshair 实例。
+  var crosshairWeaponIsSniper = false;
+  var hudCrosshairInstance = null;
+  // 准星点亮诊断：只在首次真正点亮时记一条日志。
+  var crosshairDebugLogged = false;
   var hooks = [];
   var isMyWeaponFn = null;
   var getCharAnim = null;
@@ -110,13 +133,25 @@ modules.speedgun = (function() {
   var rpgAnimSpeedFn = null;
   var grenadeAnimSpeedFn = null;
   var classGetNameFn = null;
-  var componentGetTransformFn = null;
-  var transformGetForwardFn = null;
-  var brainGetOutputCameraFn = null;
-  var scopeCameraTransform = null;
-  var scopeRayDirectionBuffer = null;
-  var scopeRayCorrectionLastLogAt = 0;
-  var scopeRayCorrectionLastWarnAt = 0;
+  // Component.get_gameObject @0x32CEB0：从 HUD_Crosshair 组件拿根对象，用于整体点亮准星。
+  var getGameObjectFn = null;
+  // UnityEngine.GameObject.SetActive(bool) @0x331CF0 / get_activeSelf @0x331F50：逐个点亮准星子对象。
+  var setGameObjectActiveFn = null;
+  var getGameObjectActiveFn = null;
+  // RectTransform.get_sizeDelta_Injected(out Vector2) @0x4F4920：
+  // 准星的可见性由尺寸决定（size = Recoil.GetCurrentPerturb() * 500），必须读真实尺寸才能判断"看不见"。
+  var getSizeDeltaFn = null;
+  var sizeDeltaBuf = null;
+  // RectTransform.SetSizeWithCurrentAnchors(axis, size) @0x4F4300：给准星条设可见下限。
+  var setCrosshairSizeFn = null;
+  // 注意：Recoil.GetCurrentPerturb(0xB19420) 仍然不许 Hook / 不许改返回值，
+  // 诊断只直读 perturbMin/perturbMax/lastTargetSize 三个字段自己估算。
+  // 扩散清零/恢复计数：两者差距大 = onLeave 没执行，扩散源被永久清零（准星尺寸会恒为 0）。
+  var perturbZeroApplied = 0;
+  var perturbRestored = 0;
+  var lastCrosshairDiagAt = 0;
+  var crosshairSizeFixCount = 0;
+  var sizeReadFailed = 0;
   var isPlayerShooting = false;
   var pendingAcquiredWeapons = [];
   var acquiredWeaponRetryFrames = 3;
@@ -147,19 +182,282 @@ modules.speedgun = (function() {
     }
   }
 
+  // ===== 枪型判定 =====
+  // 直接读 WeaponData.wpnClass(+0x10)：WeaponClass.Sniper = 1。
+  // 不调用 native（get_isSemiGun / get_isSniper 的 Hook 内部也可能要判定），避免重入。
+  function isSniperWeapon(weapon) {
+    var realData = safeReadPointer(weapon, 0xEC);
+    if (!realData) return false;
+    try { return realData.add(0x10).readU32() === 1; } catch (_) { return false; }
+  }
+
+  // 本模块是否应该动这把枪：「只改狙击枪」开启时只放行狙击枪，其余枪型一律按原版运行。
+  function isWeaponAffected(weapon) {
+    return !sniperOnly || isSniperWeapon(weapon);
+  }
+
+  // WPN_Gun+0x124 zoomIndex：>0 表示已开镜（开镜精度本来就高，盲狙功能不干预）。
+  function isWeaponZoomed(weapon) {
+    try {
+      if (!weapon || weapon.isNull()) return false;
+      return weapon.add(0x124).readS32() > 0;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // 盲狙不扩散的生效条件：开关打开 + 本地武器是狙击枪。
+  // 刻意不判断开镜状态：zoomIndex(+0x124) 的语义无法从 dump 完全确认（0 很可能就是"未开镜"
+  // 也可能是"一级镜"），一旦判错整个功能就永远不生效；而"开镜时也归零"没有任何副作用
+  // （开镜精度本来就高），所以先保证盲狙一定生效。
+  function blindSpreadFixActive() {
+    return blindNoSpread && activeWeaponSniper;
+  }
+
+  // 盲狙准星显示的生效条件：开关打开 + 当前准星武器（或刚开火过的武器）是狙击枪。
+  function blindCrosshairActive() {
+    return blindNoSpread && (crosshairWeaponIsSniper || activeWeaponSniper);
+  }
+
+  // ===== 不要再 Hook Recoil.GetCurrentPerturb（RVA 0xB19420） =====
+  // 反汇编确认：它整个游戏只被 HUD_Crosshair.Update 调用一次，返回值仅用于
+  // RectTransform.SetSizeWithCurrentAnchors 设置准星横/竖条尺寸（size = perturb * 500）。
+  // 弹道扩散是 Recoil.GetShootRay 内部直接读 perturbMin/perturbMax/detailPerturbShot 算出来的，
+  // 与这个函数无关。旧版把它清零 → 准星尺寸恒为 0 → 表现为"盲狙不扩散生效，但不开镜没有准星"。
+  // 因此这里彻底不碰返回值，弹道归零只走下面的 GetShootRay 扩散源临时清零。
+
+  // Recoil 里承载"射击扩散"的三个 PostureFloat 块，每块 5 个 float
+  // （standIdle / crouchIdle / standRun / crouchRun / floating）。
+  // 在 GetShootRay 执行期间把这三块清零，等于把弹道随机偏移量归零——
+  // 不依赖修改 float 返回值寄存器，因此任何 Frida 版本都成立；onLeave 立即还原，
+  // 不影响准星尺寸、后坐力回复等其它表现。
+  var RECOIL_PERTURB_OFFSETS = [0x10, 0x24, 0xB8]; // perturbMin / perturbMax / detailPerturbShot
+  var POSTURE_FLOAT_COUNT = 5;
+  var perturbZeroLogged = 0;
+
+  function saveRecoilPerturb(recoil) {
+    var saved = [];
+    for (var i = 0; i < RECOIL_PERTURB_OFFSETS.length; i++) {
+      var block = [];
+      for (var j = 0; j < POSTURE_FLOAT_COUNT; j++) {
+        try { block.push(recoil.add(RECOIL_PERTURB_OFFSETS[i] + j * 4).readFloat()); }
+        catch (_) { block.push(0.0); }
+      }
+      saved.push(block);
+    }
+    return saved;
+  }
+
+  // saved 为 null 表示"清零"，否则按 saved 原值写回。
+  function writeRecoilPerturb(recoil, saved) {
+    for (var i = 0; i < RECOIL_PERTURB_OFFSETS.length; i++) {
+      for (var j = 0; j < POSTURE_FLOAT_COUNT; j++) {
+        try {
+          recoil.add(RECOIL_PERTURB_OFFSETS[i] + j * 4).writeFloat(saved ? saved[i][j] : 0.0);
+        } catch (_) {}
+      }
+    }
+  }
+
+  // 遍历 HUD_Crosshair.allCrosshair(+0x1C)，把当前准星类型对应的 GameObject 强制激活。
+  // 游戏隐藏准星是对准星子对象 SetActive(false)，所以必须直接操作 GameObject（SetActive 不读
+  // methodInfo，第三个参数传 0 是安全的）。返回 true 表示这次确实点亮了。
+  function forceShowLocalCrosshair() {
+    try {
+      if (!hudCrosshairInstance || hudCrosshairInstance.isNull()) return false;
+      if (!setGameObjectActiveFn) return false;
+      var arr = safeReadPointer(hudCrosshairInstance, 0x1C); // GameObject[] allCrosshair
+      if (!arr) return false;
+      var len = arr.add(0x0C).readS32(); // 32 位 il2cpp 数组：+0xC 长度，+0x10 数据
+      if (!isFinite(len) || len <= 0 || len > 32) return false;
+      var type = 0;
+      try { type = hudCrosshairInstance.add(0x28).readS32(); } catch (_) { type = 0; } // curCrosshairType
+      if (!(type >= 0 && type < len)) type = 0;
+      var go = safeReadPointer(arr, 0x10 + type * Process.pointerSize);
+      if (!go) return false;
+      // Object.m_CachedPtr(+0x8) 为空说明对象已销毁，直接调用会崩
+      try {
+        var cached = go.add(0x8).readPointer();
+        if (!cached || cached.isNull()) return false;
+      } catch (_) { return false; }
+      var active = false;
+      try { active = getGameObjectActiveFn ? !!getGameObjectActiveFn(go, ptr(0)) : false; } catch (_) {}
+      if (!active) {
+        setGameObjectActiveFn(go, 1, ptr(0));
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  // HUD_Crosshair 根对象（Component.get_gameObject）若被整块 SetActive(false)，
+  // Update 不会执行、单独点亮子对象也没有意义，所以先补一次根对象。返回 true 表示这次点亮了。
+  function forceShowLocalCrosshairRoot() {
+    try {
+      if (!hudCrosshairInstance || hudCrosshairInstance.isNull()) return false;
+      if (!getGameObjectFn || !setGameObjectActiveFn || !getGameObjectActiveFn) return false;
+      var go = getGameObjectFn(hudCrosshairInstance, ptr(0));
+      if (!go || go.isNull()) return false;
+      // Object.m_CachedPtr(+0x8) 为空说明对象已销毁，直接调用会崩
+      try {
+        var cached = go.add(0x8).readPointer();
+        if (!cached || cached.isNull()) return false;
+      } catch (_) { return false; }
+      if (getGameObjectActiveFn(go, ptr(0))) return false;
+      setGameObjectActiveFn(go, 1, ptr(0));
+      return true;
+    } catch (_) {}
+    return false;
+  }
+
+  // ===== 盲狙准星尺寸下限 =====
+  // HUD_Crosshair.Update 里两条准星条的尺寸 = Recoil.GetCurrentPerturb() * 500；
+  // 狙击枪不开镜时游戏把这个值压到 0（或极小），于是"对象是 active 的、但什么也看不见"。
+  // 游戏算完之后读一次真实尺寸，小于可见下限才补一次 SetSizeWithCurrentAnchors。
+  var CROSSHAIR_MIN_LEN = 16.0;      // RectTransform 逻辑单位
+  var CROSSHAIR_THICK_RATIO = 6.0;   // 下限 >= 准星条厚度 * 6，跟随 prefab/DPI 比例
+
+  function readSizeDelta(rect) {
+    try {
+      if (!getSizeDeltaFn || !sizeDeltaBuf || !rect || rect.isNull()) return null;
+      getSizeDeltaFn(rect, sizeDeltaBuf, ptr(0));
+      return { w: sizeDeltaBuf.readFloat(), h: sizeDeltaBuf.add(4).readFloat() };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  // 返回 true 表示这次确实补过尺寸（说明游戏原本给的是"看不见"的值）
+  function forceCrosshairVisibleSize() {
+    try {
+      if (!hudCrosshairInstance || hudCrosshairInstance.isNull()) return false;
+      if (!setCrosshairSizeFn || !getSizeDeltaFn || !sizeDeltaBuf) return false;
+      var bars = [
+        [safeReadPointer(hudCrosshairInstance, 0x20), 0], // crosshair1_horizontal：宽度
+        [safeReadPointer(hudCrosshairInstance, 0x24), 1]  // crosshair1_vertical：高度
+      ];
+      var changed = false;
+      for (var i = 0; i < bars.length; i++) {
+        var rect = bars[i][0];
+        var axis = bars[i][1];
+        if (!rect || rect.isNull()) continue;
+        try {
+          var cached = rect.add(0x8).readPointer();
+          if (!cached || cached.isNull()) continue;
+        } catch (_) { continue; }
+        var size = readSizeDelta(rect);
+        if (!size) {
+          // 读不到尺寸（隐藏返回值约定不匹配）：连续失败就直接设一个可见下限，
+          // 宁可比原版略大，也不要"对象 active 但完全看不见"。
+          sizeReadFailed += 1;
+          if (sizeReadFailed > 10) {
+            setCrosshairSizeFn(rect, axis, CROSSHAIR_MIN_LEN, ptr(0));
+            changed = true;
+            crosshairSizeFixCount += 1;
+          }
+          continue;
+        }
+        sizeReadFailed = 0;
+        var len = axis === 0 ? size.w : size.h;
+        var thick = axis === 0 ? size.h : size.w;
+        if (!isFinite(len) || !isFinite(thick)) continue;
+        // 厚度若也是 0（prefab 被清过），先补一个可见厚度，否则长度再长也只是一条看不见的线
+        if (!(thick > 0.5)) {
+          setCrosshairSizeFn(rect, axis === 0 ? 1 : 0, 2.0, ptr(0));
+          thick = 2.0;
+        }
+        var minLen = Math.max(CROSSHAIR_MIN_LEN, thick * CROSSHAIR_THICK_RATIO);
+        if (len >= minLen) continue;
+        setCrosshairSizeFn(rect, axis, minLen, ptr(0));
+        changed = true;
+        crosshairSizeFixCount += 1;
+      }
+      return changed;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // 诊断串：一次看清「perturb 是不是 0 / 准星条真实尺寸 / 扩散源有没有被还原」
+  function crosshairDiagnostic() {
+    var parts = [];
+    try {
+      var player = safeReadPointer(hudCrosshairInstance, 0x18);
+      var recoil = safeReadPointer(player, 0x54);
+      if (recoil) {
+        var pMin = null, pMax = null, t = null;
+        try {
+          pMin = recoil.add(0x10).readFloat();
+          pMax = recoil.add(0x24).readFloat();
+          t = recoil.add(0xF4).readFloat();
+        } catch (_) {}
+        // GetCurrentPerturb 的实现就是 Lerp(perturbMin[posture], perturbMax[posture], lastTargetSize)，
+        // 这里只读字段自己估一个值（绝不调用/改写那个函数）：准星尺寸 = perturb * 500。
+        if (pMin !== null && pMax !== null && t !== null) {
+          var clampedT = Math.max(0, Math.min(1, t));
+          var est = pMin + (pMax - pMin) * clampedT;
+          parts.push('perturb~' + est.toFixed(4) + '(size~' + (est * 500).toFixed(1) + ')');
+        }
+        parts.push('min=' + (pMin === null ? '?' : pMin.toFixed(4)) + ' max=' + (pMax === null ? '?' : pMax.toFixed(4)) + ' t=' + (t === null ? '?' : t.toFixed(3)));
+      } else {
+        parts.push('recoil=null');
+      }
+      var hBar = safeReadPointer(hudCrosshairInstance, 0x20);
+      var vBar = safeReadPointer(hudCrosshairInstance, 0x24);
+      var hs = hBar ? readSizeDelta(hBar) : null;
+      var vs = vBar ? readSizeDelta(vBar) : null;
+      parts.push('barH=' + (hs ? hs.w.toFixed(1) + 'x' + hs.h.toFixed(1) : 'null'));
+      parts.push('barV=' + (vs ? vs.w.toFixed(1) + 'x' + vs.h.toFixed(1) : 'null'));
+      parts.push('清零/恢复=' + perturbZeroApplied + '/' + perturbRestored);
+      parts.push('尺寸补正=' + crosshairSizeFixCount);
+    } catch (_) {}
+    return parts.join(' ');
+  }
+
+  // ===== 射击闸门坏值自愈 =====
+  // WPN_Gun+0x110 nextAllowedShootTime 是"下一次允许射击的绝对时间"。
+  // 半自动/狙击枪 shotsPerMinute=0：清掉 isSemiGun 后游戏按全自动分支算 60/0 → +Inf 写进闸门，
+  // 此后 GunShoot 的 now >= gate 永远为假 → GunShoot_NoCheck 永不执行 →
+  // onLeave 的每发重写也永远跑不到 → 永久锁死（表现为按住左键 fireBtnPressed=1 但打不出子弹）。
+  // gate 是"绝对时间"（Time.time 基准，运行时数值本来就可能远超 10），所以只能判非法，不能判大小：
+  // 仅当 NaN / ±Inf 时写 0（0 = 立即允许），有限值一律不动，绝不干扰原版射击节奏。
+  function sanitizeShootGate(weapon) {
+    try {
+      if (!weapon || weapon.isNull()) return false;
+      var gate = weapon.add(0x110).readFloat();
+      if (!isFinite(gate)) {
+        weapon.add(0x110).writeFloat(0.0);
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
   // ===== 武器数据写入 =====
   function applyGunDataSpeed(weapon, requireGrenadeGun) {
     try {
+      // 「只改狙击枪」时其他枪型直接跳过（返回 true = 已处理，不进入重试队列）。
+      if (!isWeaponAffected(weapon)) return true;
       var data = safeReadPointer(weapon, 0x68);
       var gunData = safeReadPointer(weapon, 0xEC);
       if (!data || !gunData || !gunData.equals(data)) return false;
       if (requireGrenadeGun === true && getObjectClassName(data) !== 'WD_GrenadeGun') return false;
 
-      gunData.add(0xD0).writeFloat(fireRate);
-      weapon.add(0xF0).writeU8(0);
-      weapon.add(0x108).writeS32(0);
-      // 闸门 +0x110 不在此处写：半自动枪 RPM=0，游戏部署路径可能写 +Inf；
-      // 统一交给 GunShoot_NoCheck.onLeave 的每发公式管理，杜绝锁死。
+      // 狙击枪单独处理：只有"半自动路径"才播正式开火(拉栓)动画；清 isSemiGun 会改走全自动临时动画，
+      // 拉栓就永远不播（实测：动画倍率怎么调都没有拉栓）。所以狙击枪强制保持半自动、不预置 10x 倍率，
+      // 提速改由动画倍率驱动（ANIM_MAX_SNIPER）。代价：狙击枪必须点射，按住不放只发一发。
+      var sniper = isSniperWeapon(weapon);
+      if (sniper) {
+        gunData.add(0xD0).writeFloat(1.0);
+        weapon.add(0xF0).writeU8(1);
+      } else {
+        gunData.add(0xD0).writeFloat(fireRate);
+        weapon.add(0xF0).writeU8(0);
+        weapon.add(0x108).writeS32(0);
+      }
+      // 闸门 +0x110：部署路径可能已写入 +Inf，先自愈放行第一发；
+      // 之后的每发节奏仍由 GunShoot_NoCheck.onLeave 统一重写。
+      sanitizeShootGate(weapon);
       return true;
     } catch(e) {
       return false;
@@ -171,17 +469,22 @@ modules.speedgun = (function() {
   // 且函数开头已写 lastShootTime(+0xFC)=Time.time、全自动分支可能写 +0x110=Time.time+60/RPM
   // （半自动枪 RPM=0 → +Inf）。onLeave 时用绝对值整体覆盖闸门：
   //   闸门 = lastShootTime + base * pow((11 - M)/10, 1.7)
-  // （幂曲线：加速度越来越快；M=1→×1.0 原速，M=10→≈×0.019，狙击 1.5s→0.03s<0.05s）
+  // （幂曲线：加速度越来越快；M=1→×1.0 原速，M=10→≈×0.019；狙击枪另有动画下限钳制，见下方 minInterval）
   // base：全自动枪取 get_shootIntervalTime()（只读共享数据）；半自动/狙击枪 RPM=0 →
-  // 原版靠"正式开火动画挡下一发"节流，但连狙清 isSemiGun 后走临时动画不再挡发，
-  // 故按武器类型补基准节奏（isSniper → 1.5s，其余半自动 → 0.25s，常量在文件头）。
-  // isSniper 只读 realData.wpnClass==1，不受本功能清除的字段影响，可安全直接调用。
-  // 同步写 realData+0xD0 = M 并调 WPN_Gun.AnimSpeedSetting（游戏原生 SetFloat("FireSpeed", M)）。
+  // 按武器类型补基准节奏（isSniper → 1.5s，其余半自动 → 0.25s，常量在文件头）。
+  // 狙击枪特殊：保持 isSemiGun=1，射速由"正式拉栓动画"节流（闸门写 0 放行，避免双重计时），
+  // 提速只靠 realData+0xD0 动画倍率（≤ANIM_MAX_SNIPER）——这样拉栓动画一定会播。
+  // 枪型判定用 isSniperWeapon()：直接读 realData(+0xEC).wpnClass(+0x10)==1。
+  // 同步写 realData+0xD0 = 动画倍率并调 WPN_Gun.AnimSpeedSetting（SetFloat("FireSpeed", 倍率)）：
+  // 全自动枪 = fireRate；狙击枪 = base/interval（≤ANIM_MAX_SNIPER），保证拉栓动画完整播放。
   // 任何异常 fail-open：闸门写 0（回到旧版连点即发），绝不留锁死状态。
   function applyFireRateGate(weapon) {
     var gate = 0.0;
     try {
       var realData = safeReadPointer(weapon, 0xEC);
+      var sniper = isSniperWeapon(weapon);
+      // 「只改狙击枪」：非狙击枪不写闸门、不改动画倍率。
+      if (sniperOnly && !sniper) return;
       var base = 0.0;
       if (realData && getShootIntervalFn) {
         var raw = getShootIntervalFn(realData, ptr(0));
@@ -189,23 +492,34 @@ modules.speedgun = (function() {
       }
       if (base <= 0.0) {
         // 半自动/狙击枪（RPM=0）：类型基准节奏兜底，经幂曲线缩放。注释里的 ÷M 描述按此更新。
-        var sniper = false;
-        try { sniper = isSniperFn ? !!isSniperFn(weapon, ptr(0)) : false; } catch(_) { sniper = false; }
         base = sniper ? SEMI_BASE_SNIPER : SEMI_BASE_DEFAULT;
       }
       // 幂曲线：间隔 = base * ((11 - M)/10)^1.7。每档缩短比例递增，末段加速最猛。
       var ratio = (11.0 - fireRate) / 10.0;
       if (ratio < 0.0) ratio = 0.0;
       var interval = base * Math.pow(ratio, 1.7);
-      var lastShoot = weapon.add(0xFC).readFloat();
-      if (isFinite(lastShoot) && lastShoot > 0.0) {
-        gate = lastShoot + interval;
+      // 开火动画倍率：默认沿用滑块（全自动枪开火动画本来就短，高倍率无感）；
+      // 狙击枪改为"与射击间隔精确匹配 + 封顶"，否则拉栓动画被加速过头直接看不见。
+      var animMult = fireRate;
+      if (sniper) {
+        var minInterval = base / ANIM_MAX_SNIPER; // 动画在该倍率下播完所需的时间
+        if (interval < minInterval) interval = minInterval; // 钳制间隔，保证动画能播完
+        animMult = base / interval;               // 倍率与间隔匹配 → 每发拉栓完整播放
+        // 半自动路径由拉栓动画节流，闸门必须放行；否则闸门时长会和动画时长叠加成双倍间隔。
+        gate = 0.0;
+      } else {
+        var lastShoot = weapon.add(0xFC).readFloat();
+        if (isFinite(lastShoot) && lastShoot > 0.0) {
+          gate = lastShoot + interval;
+        }
       }
-      // lastShoot 无效时 gate 保持 0（放行），等下一发建立基准。
+      // gate 为 0 表示立即放行（狙击枪 / 尚未建立基准的第一发）。
       weapon.add(0x110).writeFloat(gate);
       if (realData) {
-        realData.add(0xD0).writeFloat(fireRate);
+        realData.add(0xD0).writeFloat(animMult);
       }
+      // AnimSpeedSetting 内部会检查 shouldSetFireSpeed(+0xF1)；置 1 确保 SetFloat("FireSpeed", animMult) 生效。
+      try { weapon.add(0xF1).writeU8(1); } catch(_) {}
       if (animSpeedSettingFn) {
         animSpeedSettingFn(weapon, ptr(0));
       }
@@ -216,6 +530,8 @@ modules.speedgun = (function() {
 
   function applyRpgDataSpeed(weapon) {
     try {
+      // RPG/AT4 不是狙击枪，「只改狙击枪」时整体跳过。
+      if (sniperOnly) return true;
       var data = safeReadPointer(weapon, 0x68);
       var rpgData = safeReadPointer(weapon, 0xF0);
       if (!data || !rpgData || !rpgData.equals(data)) return false;
@@ -236,6 +552,8 @@ modules.speedgun = (function() {
 
     try {
       weapon.readU8();
+      // 「只改狙击枪」：其他枪型整体跳过（true = 已处理，不再重试）。
+      if (!isWeaponAffected(weapon)) { sendDevLog('info', '射速', 'applyAcquired: 跳过非狙击枪 weaponId=' + weaponId); return true; }
       if (!isMyWeaponFn(weapon, ptr(0))) { sendDevLog('warn', '射速', 'applyAcquired: isMyWeapon=false weaponId=' + weaponId, 'SpeedGun skipped non-local weapon'); return false; }
 
       var data = safeReadPointer(weapon, 0x68);
@@ -552,73 +870,11 @@ modules.speedgun = (function() {
     }
   }
 
-  // ===== 开镜即时稳定修正 =====
-  // 开镜收束最终体现在 Recoil.GetShootRay 输出的方向上。这里不再猜测中间
-  // 计时字段，而是在本地玩家开火的最后一步将方向同步为当前镜头前向量。
-  function cacheScopeCamera(brain) {
-    try {
-      if (!enabled) return false;
-      if (!brain || brain.isNull() || !brainGetOutputCameraFn || !componentGetTransformFn) return false;
-      var camera = brainGetOutputCameraFn(brain, ptr(0));
-      if (!camera || camera.isNull()) return false;
-      var transform = componentGetTransformFn(camera, ptr(0));
-      if (!transform || transform.isNull()) return false;
-      scopeCameraTransform = transform;
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function readScopeCameraForward() {
-    try {
-      if (!scopeCameraTransform || scopeCameraTransform.isNull() || !transformGetForwardFn || !scopeRayDirectionBuffer) return null;
-      // P1：Transform 可能随相机销毁而失效，用 m_CachedPtr(+0x8) 验活，避免对已销毁对象调 native
-      try {
-        var _cached = scopeCameraTransform.add(0x8).readPointer();
-        if (!_cached || _cached.isNull()) { scopeCameraTransform = null; return null; }
-      } catch (_) { scopeCameraTransform = null; return null; }
-      transformGetForwardFn(scopeRayDirectionBuffer, scopeCameraTransform, ptr(0));
-      var x = scopeRayDirectionBuffer.readFloat();
-      var y = scopeRayDirectionBuffer.add(4).readFloat();
-      var z = scopeRayDirectionBuffer.add(8).readFloat();
-      var length = Math.sqrt(x * x + y * y + z * z);
-      if (!scopeSettleProbeFinite(length) || length < 0.00001) return null;
-      return { x: x / length, y: y / length, z: z / length };
-    } catch (_) {
-      return null;
-    }
-  }
-
-  function writeScopeRayDirection(retBuffer, direction) {
-    try {
-      if (!retBuffer || retBuffer.isNull() || !direction) return false;
-      retBuffer.add(0x0C).writeFloat(direction.x);
-      retBuffer.add(0x10).writeFloat(direction.y);
-      retBuffer.add(0x14).writeFloat(direction.z);
-      return true;
-    } catch (_) {
-      return false;
-    }
-  }
-
-  function applyInstantScopeStability(retBuffer) {
-    var forward = readScopeCameraForward();
-    var now = Date.now();
-    if (!forward) {
-      if ((now - scopeRayCorrectionLastWarnAt) >= 3000) {
-        scopeRayCorrectionLastWarnAt = now;
-        sendLogFile('warn', '射速', 'ScopeSettleCorrection skipped: camera_forward_unavailable');
-      }
-      return false;
-    }
-    var applied = writeScopeRayDirection(retBuffer, forward);
-    if (applied && (now - scopeRayCorrectionLastLogAt) >= 3000) {
-      scopeRayCorrectionLastLogAt = now;
-      sendLogFile('info', '射速', 'ScopeSettleCorrection applied: final ray aligned to camera forward');
-    }
-    return applied;
-  }
+  // ===== 已移除：开镜弹道强制对齐（ScopeSettleCorrection） =====
+  // 曾用 Brain 输出相机的 Transform.forward 覆盖 Recoil.GetShootRay 的最终方向，实测该 forward
+  // 与准星不一致（日志出现 final=(1.000000,0.000000,-0.000000) 世界 X 轴），会把子弹带偏、
+  // 表现为"不开镜也没准星"。该写回已彻底删除，弹道完全交回游戏原版逻辑；
+  // ScopeSettleProbe 只保留只读采样，不写任何字段。
 
   // ===== NativeFunction 初始化与状态清理 =====
   function resetNativeFunctions() {
@@ -631,11 +887,21 @@ modules.speedgun = (function() {
     rpgAnimSpeedFn = null;
     grenadeAnimSpeedFn = null;
     classGetNameFn = null;
-    componentGetTransformFn = null;
-    transformGetForwardFn = null;
-    brainGetOutputCameraFn = null;
-    scopeCameraTransform = null;
-    scopeRayDirectionBuffer = null;
+    getGameObjectFn = null;
+    setGameObjectActiveFn = null;
+    getGameObjectActiveFn = null;
+    getSizeDeltaFn = null;
+    sizeDeltaBuf = null;
+    setCrosshairSizeFn = null;
+    hudCrosshairInstance = null;
+    perturbZeroLogged = 0;
+    perturbZeroApplied = 0;
+    perturbRestored = 0;
+    lastCrosshairDiagAt = 0;
+    crosshairSizeFixCount = 0;
+    sizeReadFailed = 0;
+    crosshairDebugLogged = false;
+    crosshairWeaponIsSniper = false;
   }
 
   function initNativeFunctions(base) {
@@ -644,16 +910,22 @@ modules.speedgun = (function() {
     setAnimSpeed = new NativeFunction(base.add(0xAA8C30), "void", ["pointer", "float", "pointer"]);
     // WeaponData_Gun.get_shootIntervalTime：返回 60/shotsPerMinute，用于读取原射击间隔（只读共享数据，安全）。
     getShootIntervalFn = new NativeFunction(base.add(0xB78EF0), "float", ["pointer", "pointer"]);
-    // WPN_Gun.get_isSniper：只读 realData(+0x68).wpnClass(+0x10)==1，半自动兜底时区分狙击/其他半自动。
+    // WPN_Gun.get_isSniper：只读 realData(+0xEC).wpnClass(+0x10)==1（WeaponClass.Sniper）。
+    // 现统一改用 isSniperWeapon() 直读内存（可在 Hook 内安全使用），此绑定保留备用。
     isSniperFn = new NativeFunction(base.add(0xB63AE0), "bool", ["pointer", "pointer"]);
     // WPN_Gun.AnimSpeedSetting：游戏原生函数，经 shouldSetFireSpeed 检查后 SetFloat("FireSpeed", fireAnimMultiplier)。
     animSpeedSettingFn = new NativeFunction(base.add(0xB60B00), "void", ["pointer", "pointer"]);
     rpgAnimSpeedFn = new NativeFunction(base.add(0xB66CA0), "void", ["pointer", "pointer"]);
     grenadeAnimSpeedFn = new NativeFunction(base.add(0xB5F7A0), "void", ["pointer", "pointer"]);
-    componentGetTransformFn = new NativeFunction(base.add(0x32CF40), "pointer", ["pointer", "pointer"]);
-    transformGetForwardFn = new NativeFunction(base.add(0x3F3F20), "void", ["pointer", "pointer", "pointer"]);
-    brainGetOutputCameraFn = new NativeFunction(base.add(0x82CDB0), "pointer", ["pointer", "pointer"]);
-    scopeRayDirectionBuffer = Memory.alloc(12);
+    // Component.get_gameObject：从 HUD_Crosshair 组件拿根对象（盲狙点亮准星用）。
+    getGameObjectFn = new NativeFunction(base.add(0x32CEB0), "pointer", ["pointer", "pointer"]);
+    // UnityEngine.GameObject.SetActive / get_activeSelf：直接点亮准星根对象与子对象。
+    setGameObjectActiveFn = new NativeFunction(base.add(0x331CF0), "void", ["pointer", "bool", "pointer"]);
+    getGameObjectActiveFn = new NativeFunction(base.add(0x331F50), "bool", ["pointer", "pointer"]);
+    // RectTransform 尺寸读写：盲狙准星"对象可见但尺寸为 0"时靠这两个函数判断并补正。
+    getSizeDeltaFn = new NativeFunction(base.add(0x4F4920), "void", ["pointer", "pointer", "pointer"]);
+    setCrosshairSizeFn = new NativeFunction(base.add(0x4F4300), "void", ["pointer", "int", "float", "pointer"]);
+    if (!sizeDeltaBuf) sizeDeltaBuf = Memory.alloc(8); // Vector2 (w, h)
   }
 
   function initClassNameFunction(mod) {
@@ -676,10 +948,10 @@ modules.speedgun = (function() {
 
   function resetRuntimeState() {
     isPlayerShooting = false;
+    activeWeaponSniper = false;
+    activeWeaponZoomed = false;
     pendingScopeSettleWeapon = null;
     scopeSettleProbeLastRecoil = null;
-    scopeRayCorrectionLastLogAt = 0;
-    scopeRayCorrectionLastWarnAt = 0;
     clearAcquiredWeaponTasks();
   }
 
@@ -861,26 +1133,34 @@ modules.speedgun = (function() {
                 isPlayerShooting = true;
                 pendingScopeSettleWeapon = this.self;
                 scopeSettleProbeLastRecoil = null;
-                this.self.add(0xF0).writeU8(0);
-                // 不在此处碰 +0x110 闸门：GunShoot 按住时每帧被调用（含未射出的帧），
-                // 闸门只允许在真实射出后（GunShoot_NoCheck.onLeave）统一重写。
-                this.self.add(0x108).writeS32(0);
+                var sniper = isSniperWeapon(this.self);
+                activeWeaponSniper = sniper;
+                activeWeaponZoomed = isWeaponZoomed(this.self);
+                // 盲狙准星：顺手刷新"当前准星武器"是否狙击枪，切枪后第一次开火即可生效。
+                crosshairWeaponIsSniper = sniper;
+                // 狙击枪不碰 +0xF0 / +0x108：保持半自动状态机，才会走正式拉栓动画。
+                // 「只改狙击枪」时非狙击枪同样不碰，完全按原版运行。
+                if (!sniper && !sniperOnly) {
+                  this.self.add(0xF0).writeU8(0);
+                  this.self.add(0x108).writeS32(0);
+                }
+                // +0x110 闸门：这里只做坏值自愈（NaN/±Inf → 0），有限值一律不动。
+                // 正常每发节奏仍由 GunShoot_NoCheck.onLeave 重写，不会被这里覆盖。
+                if (!sniperOnly || sniper) sanitizeShootGate(this.self);
                 var anim = getCharAnim(this.self, ptr(0));
                 if (!anim.isNull()) {
                   // TEMP TPS jitter test: disable direct 10x visual animation speed.
                   // setAnimSpeed(anim, 10.0, ptr(0));
                 }
-                var realData = this.self.add(0xEC).readPointer();
-                if (!realData.isNull()) {
-                  realData.add(0x1BC).writeU8(0);
-                }
+                // realData+0x1BC closeZoomWhenShoot 保持武器原值：
+                // 巴雷特等栓狙原版为 true（开镜开一枪强制关镜再拉栓），清 0 会变成射手步枪行为。
               }
             } catch(e) {}
           },
           onLeave: function(retVal) {
             if (!this.self) return;
             try {
-              if (isMyWeaponFn(this.self, ptr(0))) {
+              if (isMyWeaponFn(this.self, ptr(0)) && !isSniperWeapon(this.self) && !sniperOnly) {
                 this.self.add(0x108).writeS32(0);
               }
             } catch(e) {}
@@ -910,21 +1190,26 @@ modules.speedgun = (function() {
         }));
       } catch(e) { sendDevLog('warn', '射速', 'GunShoot_NoCheck Hook失败: ' + e.message); }
 
-      // 2.05) Brain.PushStateToUnityCamera — 缓存正在输出的本地镜头，用作最终弹道方向。
-      try {
-        hooks.push(Interceptor.attach(base.add(0x82B750), {
-          onEnter: function(args) { this.brain = args[0]; },
-          onLeave: function() { cacheScopeCamera(this.brain); }
-        }));
-      } catch(e) { sendDevLog('warn', '射速', '镜头方向缓存 Hook失败: ' + e.message); }
-
-      // 2.1) Recoil.GetShootRay — 只保存本地本次射击的 Recoil 指针，供 ScopeSettleProbe 读取。
+      // 2.1) Recoil.GetShootRay — 盲狙扩散清零 + 只读探针（绝不改写返回的弹道方向）。
+      // 盲狙不扩散：在弹道计算期间把 Recoil 的扩散源（perturbMin/perturbMax/detailPerturbShot）
+      // 临时清零，onLeave 立即还原原值，因此不影响准星尺寸、后坐力回复等其它表现。
       try {
         hooks.push(Interceptor.attach(base.add(0xB195C0), {
           onEnter: function(args) {
             try {
               this.retBuffer = args[0];
+              this.recoilPtr = args[1];
               this.localShot = isPlayerShooting;
+              this.savedPerturb = null;
+              if (blindSpreadFixActive() && args[1] && !args[1].isNull()) {
+                this.savedPerturb = saveRecoilPerturb(args[1]);
+                writeRecoilPerturb(args[1], null);
+                perturbZeroApplied += 1;
+                if (perturbZeroLogged === 0) {
+                  perturbZeroLogged = 1;
+                  sendLogFile('info', '射速', '盲狙扩散已在弹道计算期间清零（Recoil perturbMin/Max/detailPerturbShot）');
+                }
+              }
               if (isPlayerShooting && args[1] && !args[1].isNull()) {
                 scopeSettleProbeLastRecoil = args[1];
                 if (pendingScopeSettleWeapon) {
@@ -935,39 +1220,38 @@ modules.speedgun = (function() {
             } catch (_) {}
           },
           onLeave: function() {
+            if (this.savedPerturb && this.recoilPtr && !this.recoilPtr.isNull()) {
+              writeRecoilPerturb(this.recoilPtr, this.savedPerturb);
+              this.savedPerturb = null;
+              perturbRestored += 1;
+            }
             if (!this.localShot) return;
-            var originalDirection = readScopeRayDirection(this.retBuffer);
-            var corrected = applyInstantScopeStability(this.retBuffer);
             var direction = readScopeRayDirection(this.retBuffer);
             if (!direction) return;
             var _logNow = Date.now();
             if (_logNow - scopeRayLogLastAt < 2000) return; // P1：每发日志限频
             scopeRayLogLastAt = _logNow;
-            sendLogFile('info', '射速', 'ScopeSettleProbe final_ray corrected=' + corrected + ' original=' + (originalDirection ? originalDirection.x.toFixed(6) + ',' + originalDirection.y.toFixed(6) + ',' + originalDirection.z.toFixed(6) : 'unavailable') + ' final=' + direction.x.toFixed(6) + ',' + direction.y.toFixed(6) + ',' + direction.z.toFixed(6));
+            sendLogFile('info', '射速', 'ScopeSettleProbe final_ray original=' + direction.x.toFixed(6) + ',' + direction.y.toFixed(6) + ',' + direction.z.toFixed(6) + ' (readonly)');
           }
         }));
-      } catch(e) { sendDevLog('warn', '射速', 'Recoil.GetShootRay ScopeSettleProbe Hook失败: ' + e.message); }
+      } catch(e) { sendDevLog('warn', '射速', 'Recoil.GetShootRay 盲狙扩散 Hook失败: ' + e.message); }
 
-      // 2.5) WPN_Gun.get_isSemiGun — 半自动→全自动
+      // 2.5) WPN_Gun.get_isSemiGun — 半自动→全自动（狙击枪除外：必须保持半自动才播正式拉栓动画）
       try {
         hooks.push(Interceptor.attach(base.add(0xB63AD0), {
-          onLeave: function(retVal) { retVal.replace(0); }
+          onEnter: function(args) { this.self = args[0]; },
+          onLeave: function(retVal) {
+            try {
+              if (sniperOnly || (this.self && !this.self.isNull() && isSniperWeapon(this.self))) return;
+              retVal.replace(0);
+            } catch (_) { retVal.replace(0); }
+          }
         }));
       } catch(e) { sendDevLog('warn', '射速', 'get_isSemiGun Hook失败: ' + e.message); }
 
-      // 2.6) WPN_Gun.CloseZoom — 狙击镜不关闭（新增：连狙功能）
-      try {
-        hooks.push(Interceptor.attach(base.add(0xB60F00), {
-          onEnter: function(args) {
-            this.self = args[0];
-            try {
-              if (isMyWeaponFn(this.self, ptr(0))) {
-                args[1] = ptr(0);
-              }
-            } catch(e) {}
-          }
-        }));
-      } catch(e) { sendDevLog('warn', '射速', 'CloseZoom Hook失败: ' + e.message); }
+      // 2.6) 已移除 WPN_Gun.CloseZoom Hook：
+      // 它曾把 rapidly 参数改成 false 来"阻止收镜"，会改变栓狙原版"开镜开一枪强制关镜再拉栓"的特性。
+      // 关镜与否现在完全由武器自身配置 realData+0x1BC closeZoomWhenShoot 决定，本模块不再干预。
 
       // 2.7) Player.TryPickUpWeapon — 捡武器时立即设置动画速度（新增：补给箱处理）
       try {
@@ -988,16 +1272,19 @@ modules.speedgun = (function() {
                 var data = this.wpn.add(0x68).readPointer();
                 if (!data.isNull()) {
                   var wpnClass = data.add(0x10).readU32();
-                  if (wpnClass === 5) {
-                    var realData = this.wpn.add(0xEC).readPointer();
+                  var realData = this.wpn.add(0xEC).readPointer();
+                  if (wpnClass === 1) {
+                    // 狙击枪：保持半自动（只有半自动路径才播正式拉栓动画），动画倍率先复位成 1x，
+                    // 实际倍率由 GunShoot_NoCheck.onLeave 每发写入。
+                    // 不写 realData+0x1BC：closeZoomWhenShoot 保持武器原值（栓狙开火强制关镜再拉栓）。
+                    this.wpn.add(0xF0).writeU8(1);
+                    if (!realData.isNull()) {
+                      realData.add(0xD0).writeFloat(1.0);
+                    }
+                  } else if (!sniperOnly && wpnClass === 5) {
+                    // 手枪（半自动）动画倍率；「只改狙击枪」时不碰。
                     if (!realData.isNull()) {
                       realData.add(0xD0).writeFloat(fireRate);
-                    }
-                  }
-                  if (wpnClass === 1 || wpnClass === 2) {
-                    var realData = this.wpn.add(0xEC).readPointer();
-                    if (!realData.isNull()) {
-                      realData.add(0x1BC).writeU8(0);
                     }
                   }
                 }
@@ -1034,6 +1321,7 @@ modules.speedgun = (function() {
             if (!this.self) return;
             try {
               if (isMyWeaponFn(this.self, ptr(0))) {
+                if (sniperOnly) return; // 「只改狙击枪」：RPG/AT4 按原版
                 var anim = getCharAnim(this.self, ptr(0));
                 if (!anim.isNull()) {
                   // TEMP TPS jitter test: disable direct 10x visual animation speed.
@@ -1058,6 +1346,7 @@ modules.speedgun = (function() {
             if (!this.self) return;
             try {
               if (isMyWeaponFn(this.self, ptr(0))) {
+                if (sniperOnly) return; // 「只改狙击枪」：RPG/AT4 按原版
                 this.self.add(0xF8).writeS32(1);
                 var realData = this.self.add(0xF0).readPointer();
                 if (!realData.isNull()) {
@@ -1076,21 +1365,85 @@ modules.speedgun = (function() {
           onEnter: function(args) { this.self = args[0]; },
           onLeave: function(retVal) {
             if (!isPlayerShooting || !this.self) return;
-            this.self.add(0x68).writeFloat(0.0);
-            this.self.add(0x6C).writeFloat(0.0);
-            this.self.add(0x70).writeFloat(0.0);
-            this.self.add(0x74).writeFloat(0.0);
+            if (sniperOnly && !activeWeaponSniper) return; // 「只改狙击枪」：其他枪后坐力按原版
+            // 只清连发累积计数：保留每发可见的枪口上跳（addYaw/addPitch 及其目标值交给原版衰减），
+            // 四路清零会让枪口完全不动，视觉上就是"没有开火反馈"。
             this.self.add(0xA8).writeS32(0);
           }
         }));
       } catch(e) { sendDevLog('warn', '射速', 'Recoil.OnGunShot Hook失败: ' + e.message); }
 
-      // 7) Recoil.GetCurrentPerturb — 强制 0 扩散
+      // 7) Weapon.CrosshairSetting — 记录"当前准星武器"是否本地狙击枪（HUD Hook 拿不到武器指针）。
       try {
-        hooks.push(Interceptor.attach(base.add(0xB19420), {
-          onLeave: function(retVal) { retVal.replace(0.0); }
+        hooks.push(Interceptor.attach(base.add(0xB6C4C0), {
+          onEnter: function(args) { this.self = args[0]; },
+          onLeave: function() {
+            try {
+              if (!this.self || this.self.isNull()) return;
+              var mine = isMyWeaponFn(this.self, ptr(0));
+              crosshairWeaponIsSniper = mine && isSniperWeapon(this.self);
+              // 盲狙：这把枪部署时补一次显示。只走 GameObject.SetActive 这条安全路径，
+              // 不再调 Singleton.SetVisible（0x4A8030 内部只认 methodInfo，第三个参数传 0 会解引用空指针）。
+              if (blindCrosshairActive()) {
+                forceShowLocalCrosshairRoot();
+                forceShowLocalCrosshair();
+              }
+            } catch (_) {}
+          }
         }));
-      } catch(e) { sendDevLog('warn', '射速', 'Recoil.GetCurrentPerturb Hook失败: ' + e.message); }
+      } catch(e) { sendDevLog('warn', '射速', 'Weapon.CrosshairSetting Hook失败: ' + e.message); }
+
+      // 8) HUD_Crosshair.Update — 缓存实例 + 每帧兜底点亮。
+      // 注意：Update 只在准星根对象启用时才会执行，所以根对象被禁用时实例只能靠下面的 SetType Hook 拿到。
+      try {
+        hooks.push(Interceptor.attach(base.add(0xB05390), {
+          onEnter: function(args) {
+            try { if (args[0] && !args[0].isNull()) hudCrosshairInstance = args[0]; } catch (_) {}
+          },
+          onLeave: function() {
+            if (!blindCrosshairActive()) return;
+            try {
+              var rootShown = forceShowLocalCrosshairRoot();
+              var shown = forceShowLocalCrosshair();
+              // 关键：对象 active 不等于看得见。准星条尺寸 = perturb * 500，
+              // 狙击枪不开镜时游戏给的是 0 → 这里读真实尺寸，过小才补一次可见下限。
+              var resized = forceCrosshairVisibleSize();
+              if (!crosshairDebugLogged) {
+                crosshairDebugLogged = true;
+                sendLogFile('info', '射速', '盲狙准星检查: hud=' + (hudCrosshairInstance ? 'ok' : 'null')
+                  + ' 根对象=' + (rootShown ? '已点亮' : '原本可见')
+                  + ' 准星子对象=' + (shown ? '已点亮' : '原本可见')
+                  + ' 尺寸补正=' + (resized ? '已补' : '无需'));
+              }
+              var nowMs = Date.now();
+              if (nowMs - lastCrosshairDiagAt >= 5000) {
+                lastCrosshairDiagAt = nowMs;
+                sendLogFile('info', '射速', '盲狙准星诊断: ' + crosshairDiagnostic());
+              }
+            } catch (_) {}
+          }
+        }));
+      } catch(e) { sendDevLog('warn', '射速', 'HUD_Crosshair.Update Hook失败: ' + e.message); }
+
+      // 9) HUD_Crosshair.SetType — 实例来源兜底。
+      // Update 在根对象被禁用时不会执行，而 SetType 由 Weapon.CrosshairSetting 在每次部署/切枪时
+      // 直接调用，args[0] 就是 HUD_Crosshair 实例；onLeave 里原函数刚做完 SetActive(旧类型,false) /
+      // SetActive(新类型,true)，这里再补一次，等价于"游戏隐藏后立刻点亮"。
+      try {
+        hooks.push(Interceptor.attach(base.add(0xB05180), {
+          onEnter: function(args) {
+            try { if (args[0] && !args[0].isNull()) hudCrosshairInstance = args[0]; } catch (_) {}
+          },
+          onLeave: function() {
+            if (!blindCrosshairActive()) return;
+            try {
+              forceShowLocalCrosshairRoot();
+              forceShowLocalCrosshair();
+              forceCrosshairVisibleSize();
+            } catch (_) {}
+          }
+        }));
+      } catch(e) { sendDevLog('warn', '射速', 'HUD_Crosshair.SetType Hook失败: ' + e.message); }
 
       enabled = true;
       sendDevLog('success', '射速', '射速变快已启用');
@@ -1124,6 +1477,20 @@ modules.speedgun = (function() {
     fireRate = numeric;
   }
 
+  // 「只改狙击枪」开关：true 时非狙击枪完全按原版运行。
+  function setSniperOnly(value) {
+    sniperOnly = !!value;
+    sendDevLog('info', '射速', '只改狙击枪=' + sniperOnly);
+  }
+
+  // 「盲狙不扩散且显示准星」：狙击枪弹道扩散归零，并保证 HUD 准星可见。
+  function setBlindNoSpread(value) {
+    blindNoSpread = !!value;
+    perturbZeroLogged = 0;
+    crosshairDebugLogged = false;
+    sendDevLog('info', '射速', '盲狙不扩散且显示准星=' + blindNoSpread);
+  }
+
   return {
     enable: enableFeature,
     disable: disableFeature,
@@ -1131,7 +1498,9 @@ modules.speedgun = (function() {
     notifyWeaponAcquired: notifyWeaponAcquired,
     processPendingWeaponSpeed: processPendingWeaponSpeed,
     isEnabled: isEnabled,
-    setFireRate: setFireRate
+    setFireRate: setFireRate,
+    setSniperOnly: setSniperOnly,
+    setBlindNoSpread: setBlindNoSpread
   };
 })();
 
@@ -1157,6 +1526,12 @@ function __pluginApplyConfig(config) {
 
   if (typeof module.setFireRate === 'function' && __pluginConfig.fire_rate != null) {
     module.setFireRate(__pluginConfig.fire_rate);
+  }
+  if (typeof module.setSniperOnly === 'function' && __pluginConfig.sniper_only != null) {
+    module.setSniperOnly(__pluginConfig.sniper_only);
+  }
+  if (typeof module.setBlindNoSpread === 'function' && __pluginConfig.blind_no_spread != null) {
+    module.setBlindNoSpread(__pluginConfig.blind_no_spread);
   }
 
   return { ok: true, config: __pluginConfig };
