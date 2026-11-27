@@ -83,7 +83,14 @@ function registerCleanup(callback) {
 // 通过ESP读取伤害结构体，将type字段改为4（无敌类型）
 
 modules.godmode = (function() {
+  // 板甲减伤：开关（enabled）决定百分比是否生效，armorReduction 只是参数。
+  // armorReduction：0 = 原版，100 = 完全免伤（无敌），1~99 = 按比例减伤且必定能被打死。
   var enabled = false;
+  var armorReduction = 0;
+  // 同一次伤害事件去重（Player.OnEntityHurt 与 Entity.OnEntityHurt 会先后命中同一个 DamageEventData）
+  var lastHurtEventPtr = null;
+  var lastHurtWrittenValue = 0;
+  var hooksInstalled = false;
   var hurtHook = null;
   var playerHurtHook = null;
   var refreshTimer = null;
@@ -228,11 +235,42 @@ modules.godmode = (function() {
           if (!entity || entity.isNull()) return;
           if (!cachedMyPlayer || cachedMyPlayer.isNull()) return;
           if (!entity.equals(cachedMyPlayer)) return;
+          if (!enabled) return;                   // 开关关闭 = 完全原版（百分比不生效）
+          var pct = armorReduction;
+          if (!(pct > 0)) return;                 // 0% = 完全原版
+          if (pct > 100) pct = 100;
           var eventPtr = ptr(this.context.esp.toString()).add(8);
           var damageAddr = eventPtr.add(OFF.Dmg_damage);
           var oldDamage = damageAddr.readFloat();
-          damageAddr.writeFloat(0.0);
-          if (oldDamage !== 0) sendLog('info', 'HP', '玩家掉血已拦截! (原伤害=' + oldDamage + ')');
+          if (!(oldDamage > 0)) return;
+
+          // 同一次伤害会先后经过 Player.OnEntityHurt(override) 和 Entity.OnEntityHurt(base)，
+          // 不去重会把 50% 算成 25%（甚至更小），这里按「事件指针 + 上次写入值」识别重复。
+          if (lastHurtEventPtr && lastHurtEventPtr.equals(eventPtr)
+              && Math.abs(oldDamage - lastHurtWrittenValue) < 0.0001) return;
+
+          var newDamage;
+          if (pct >= 100) {
+            newDamage = 0;   // 100% = 无敌（与原"金刚不坏"完全一致的免伤路径）
+          } else {
+            newDamage = oldDamage * (1 - pct / 100);
+            // 关键：保底 1 点伤害。
+            // 游戏会把"小于 1 / 取整后为 0"的伤害当成没打中而丢弃，如果照着比例缩小，
+            // 残血时小伤害全被吃掉 → 表现为"血卡住不死"（锁血）。所以减伤后最低给 1 点
+            // （原始伤害本身小于 1 时保持原值，那种伤害原版也无效）。
+            var floor = Math.min(oldDamage, 1.0);
+            if (newDamage < floor) newDamage = floor;
+          }
+
+          damageAddr.writeFloat(newDamage);
+          lastHurtEventPtr = eventPtr;
+          lastHurtWrittenValue = newDamage;
+
+          if (pct >= 100) {
+            sendLog('info', 'HP', '板甲减伤 100%：伤害已免疫 (原伤害=' + oldDamage + ')');
+          } else {
+            sendLog('info', 'HP', '板甲减伤 ' + pct + '%: ' + oldDamage + ' -> ' + newDamage);
+          }
         } catch (e) {
           sendLog('warn', 'HP', 'Entity_OnEntityHurt 处理异常: ' + (e && e.message ? e.message : e));
         }
@@ -263,6 +301,67 @@ modules.godmode = (function() {
     } catch(e) {}
     try { lifecycleHooks.push(Interceptor.attach(base.add(0xAEE850), { onEnter: beginRoomShutdown })); } catch(e) {}
     try { lifecycleHooks.push(Interceptor.attach(base.add(0xAFB6F0), { onEnter: beginRoomShutdown })); } catch(e) {}
+    hooksInstalled = true;
+  }
+
+  // 受伤 Hook 由"金刚不坏"和"板甲减伤"共用：任一需要就装，两个都不要才卸。
+  function ensureHooks() {
+    var mod = getGameAssembly();
+    if (!mod) {
+      sendBothLog('error', 'HP', '无敌暂未就绪，请重新连接游戏后重试', 'Invincibility GameAssembly.dll not found');
+      return false;
+    }
+    if (hooksInstalled) return true;
+    if (!initNativeFunctions()) {
+      sendBothLog('error', 'HP', '无敌初始化失败，请稍后重试', 'Invincibility NativeFunction init failed');
+      return false;
+    }
+    installHooks(mod.base);
+    cachedMyPlayer = findMyPlayer();
+    if (cachedMyPlayer) {
+      sendLog('info', 'HP', '已找到玩家: ' + cachedMyPlayer);
+    } else {
+      sendLog('info', 'HP', '等待玩家出现（自动刷新中）...');
+    }
+    startRefresh();
+    return true;
+  }
+
+  function removeHooks() {
+    if (hurtHook) { try { hurtHook.detach(); } catch(e) {} hurtHook = null; }
+    if (playerHurtHook) { try { playerHurtHook.detach(); } catch(e) {} playerHurtHook = null; }
+    for (var i = 0; i < lifecycleHooks.length; i++) { try { lifecycleHooks[i].detach(); } catch(e) {} }
+    lifecycleHooks = [];
+    stopRefresh();
+    roomShuttingDown = true;
+    cachedMyPlayer = null;
+    hooksInstalled = false;
+  }
+
+  // 板甲减伤：0 = 原版；1~99 = 按比例减伤（保底 1 点，必定能被打死）；100 = 完全免伤。
+  var lastArmorLog = -1;
+  function setArmorReduction(value) {
+    var v = Number(value);
+    if (!isFinite(v)) return armorReduction;
+    v = Math.max(0, Math.min(100, v));
+    armorReduction = v;
+    lastHurtEventPtr = null;   // 比例变了，去重缓存立即失效
+    // 只有开关打开时才真正装/卸 Hook；开关关闭时只记住数值，不产生任何效果。
+    if (enabled) {
+      if (v > 0) {
+        ensureHooks();
+      } else if (hooksInstalled) {
+        removeHooks();
+      }
+    } else if (hooksInstalled) {
+      removeHooks();
+    }
+    // 拖动滑块会连续下发，按 1% 粒度记日志，避免刷屏
+    if (lastArmorLog < 0 || Math.abs(v - lastArmorLog) >= 1 || v === 0) {
+      lastArmorLog = v;
+      sendLog('info', 'HP', '板甲减伤 = ' + v + '%');
+    }
+    return armorReduction;
   }
 
   var lastRefreshAtMs = 0;
@@ -311,50 +410,55 @@ modules.godmode = (function() {
   }
 
   return {
+    // 开关语义：enable/disable 只切换「百分比是否生效」，不会改动已设定的百分比数值。
     enable: function() {
-      if (enabled) {
-        sendLog('info', 'HP', '无敌模式已启用，跳过');
-        return;
-      }
-      var mod = getGameAssembly();
-      if (!mod) {
-        sendBothLog('error', 'HP', '无敌暂未就绪，请重新连接游戏后重试', 'Invincibility GameAssembly.dll not found');
-        return;
-      }
-      if (!initNativeFunctions()) {
-        sendBothLog('error', 'HP', '无敌初始化失败，请稍后重试', 'Invincibility NativeFunction init failed');
-        return;
-      }
-      installHooks(mod.base);
-      cachedMyPlayer = findMyPlayer();
-      if (cachedMyPlayer) {
-        sendLog('info', 'HP', '已找到玩家: ' + cachedMyPlayer);
-      } else {
-        sendLog('info', 'HP', '等待玩家出现（自动刷新中）...');
-      }
-      startRefresh();
       enabled = true;
-      sendLog('success', 'HP', '无敌模式已启用!');
-      sendStatus('godmode', true);
+      lastHurtEventPtr = null;
+      if (armorReduction > 0) {
+        if (!ensureHooks()) {
+          sendBothLog('error', 'HP', '板甲减伤已开启但 Hook 安装失败，请重新连接游戏后重试', 'Armor reduction hook install failed');
+          return { ok: false, reason: 'hooks_unavailable', enabled: true, active: false, armor_reduction: armorReduction };
+        }
+        sendLog('success', 'HP', '板甲减伤已生效: ' + armorReduction + '%');
+      } else {
+        sendLog('info', 'HP', '板甲减伤已开启，当前 0%（原版伤害），拖动滑块设定比例');
+      }
+      return { ok: true, enabled: true, active: armorReduction > 0, armor_reduction: armorReduction };
     },
     disable: function() {
-      if (!enabled) return;
-      if (hurtHook) { try { hurtHook.detach(); } catch(e) {} hurtHook = null; }
-      if (playerHurtHook) { try { playerHurtHook.detach(); } catch(e) {} playerHurtHook = null; }
-      for (var i = 0; i < lifecycleHooks.length; i++) { try { lifecycleHooks[i].detach(); } catch(e) {} }
-      lifecycleHooks = [];
-      stopRefresh();
-      roomShuttingDown = true;
-      cachedMyPlayer = null;
       enabled = false;
-      sendLog('info', 'HP', '无敌模式已禁用');
+      removeHooks();
+      sendLog('info', 'HP', '板甲减伤已关闭（保留 ' + armorReduction + '%，重新打开即恢复）');
+      return { ok: true, enabled: false, active: false, armor_reduction: armorReduction };
+    },
+    applyConfig: function(config) {
+      if (config && Object.prototype.hasOwnProperty.call(config, 'armor_reduction')) {
+        setArmorReduction(config.armor_reduction);
+      }
+      return {
+        ok: true,
+        enabled: enabled,
+        active: enabled && armorReduction > 0 && hooksInstalled,
+        armor_reduction: armorReduction,
+        hookInstalled: hooksInstalled
+      };
+    },
+    shutdown: function() {
+      enabled = false;
+      armorReduction = 0;
+      lastArmorLog = -1;
+      lastHurtEventPtr = null;
+      removeHooks();
       sendStatus('godmode', false);
+      return { ok: true };
     },
     isEnabled: function() { return enabled; },
     getStatus: function() {
       return {
         enabled: enabled,
-        hookInstalled: hurtHook !== null,
+        active: enabled && armorReduction > 0 && hooksInstalled,
+        armor_reduction: armorReduction,
+        hookInstalled: hooksInstalled,
         myPlayer: cachedMyPlayer ? cachedMyPlayer.toString() : null,
       };
     }
@@ -381,6 +485,12 @@ function __pluginApplyConfig(config) {
   var module = __pluginModule();
   if (!module) return { ok: false, reason: 'module_not_loaded', config: __pluginConfig };
 
+  // 配置始终下发给模块：数值只做记录，是否真正生效由开关（enable/disable）决定。
+  if (typeof module.applyConfig === 'function') {
+    var result = module.applyConfig(__pluginConfig);
+    if (result && typeof result === 'object') result.config = __pluginConfig;
+    return result;
+  }
   return { ok: true, config: __pluginConfig };
 }
 
@@ -389,7 +499,8 @@ function __pluginEnable(config) {
   var module = __pluginModule();
   if (!module || typeof module.enable !== 'function') return { ok: false, reason: 'enable_missing' };
   var result = module.enable();
-  __pluginEnabled = true;
+  // 开关状态以模块为准，避免 RPC 失败时 UI 与实际不一致
+  __pluginEnabled = !!(result && result.ok !== false && result.enabled !== false);
   return result || { ok: true, enabled: true };
 }
 
@@ -407,11 +518,18 @@ function __pluginStatus() {
     if (module && typeof module.getstatus === 'function') stats = module.getstatus();
     else if (module && typeof module.getStatus === 'function') stats = module.getStatus();
   } catch (_) {}
+  if (stats && typeof stats.enabled === 'boolean') __pluginEnabled = stats.enabled;
   return { enabled: __pluginEnabled, config: __pluginConfig, stats: stats };
 }
 
 function __pluginCleanup(payload) {
-  __pluginDisable();
+  var module = __pluginModule();
+  if (module && typeof module.shutdown === 'function') {
+    try { module.shutdown(); } catch (_) {}
+  } else {
+    __pluginDisable();
+  }
+  __pluginEnabled = false;
   return { ok: true, reason: payload && payload.reason ? payload.reason : 'cleanup' };
 }
 

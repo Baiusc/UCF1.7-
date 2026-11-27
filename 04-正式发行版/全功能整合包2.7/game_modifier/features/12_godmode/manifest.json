@@ -1,11 +1,11 @@
 {
     "feature_id":  "godmode",
-    "canonical_id":  "invincibility",
-    "display_name":  "金刚不坏",
+    "canonical_id":  "armor_reduction",
+    "display_name":  "板甲减伤",
     "category":  "player",
     "tab":  "player_tab",
     "order":  20,
-    "desc":  "角色受到攻击时不会受伤",
+    "desc":  "开关控制百分比是否生效：100% = 无敌，1%~99% 仍会被打死（不会锁血），0% = 原版。",
     "script":  "script.js",
     "layout":  {
                    "card_type":  "simple",
@@ -17,10 +17,22 @@
                      {
                          "type":  "switch",
                          "action":  "enable"
+                     },
+                     {
+                         "type":  "slider",
+                         "action":  "setConfig",
+                         "key":  "armor_reduction",
+                         "label":  "板甲减伤",
+                         "min":  0.0,
+                         "max":  100.0,
+                         "step":  1.0,
+                         "default":  0.0,
+                         "suffix":  "%",
+                         "live_when_disabled":  true
                      }
                  ],
     "config":  {
-
+                   "armor_reduction":  0.0
                },
     "rpc":  [
                 "enable",
@@ -36,7 +48,9 @@
                    "runtime_script_js":  "features/12_godmode/script.js"
                },
     "ui_handles":  {
-                       "switch":  "godmode_switch"
+                       "switch":  "godmode_switch",
+                       "slider_var":  "armor_reduction_var",
+                       "slider_label":  "armor_reduction_label"
                    },
     "runtime":  {
                     "type":  "plugin_script"
