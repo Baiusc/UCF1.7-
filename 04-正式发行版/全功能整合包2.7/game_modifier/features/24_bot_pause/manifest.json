@@ -7,7 +7,7 @@
   "tab_title": "游戏测试",
   "tab_order": 70,
   "order": 110,
-  "desc": "所有人机停止行动。",
+  "desc": "所有人机停止行动；可勾选「菜单暂停」在按 ESC 呼出游戏菜单时自动暂停。",
   "script": "script.js",
   "hotkey": {
     "enabled": true
@@ -24,9 +24,19 @@
     {
       "type": "switch",
       "action": "enable"
+    },
+    {
+      "type": "switch",
+      "action": "setConfig",
+      "key": "menu_pause",
+      "label": "菜单暂停",
+      "default": false,
+      "live_when_disabled": true
     }
   ],
-  "config": {},
+  "config": {
+    "menu_pause": false
+  },
   "rpc": [
     "enable",
     "disable",
@@ -46,11 +56,13 @@
     "runtime_script_js": "features/24_bot_pause/script.js"
   },
   "ui_handles": {
-    "switch": "bot_pause_switch"
+    "switch": "bot_pause_switch",
+    "menu_pause_var": "bot_pause_menu_pause_var"
   },
   "ui_text": {
     "lines": [
-      "所有人机停止行动。"
+      "所有人机停止行动。",
+      "菜单暂停：按 ESC 呼出游戏菜单时自动暂停人机，关闭菜单后恢复。"
     ]
   },
   "state": {

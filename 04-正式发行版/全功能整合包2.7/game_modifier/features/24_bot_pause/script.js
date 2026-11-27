@@ -32,7 +32,12 @@
     GameManager_Awake: 0xAFA250,
     GameManager_OnDestroy: 0xAFB6F0,
     ModeBase_Update: 0xAF6A00,
-    ModeBase_ExitGame: 0xAEE850
+    ModeBase_ExitGame: 0xAEE850,
+    // 菜单暂停：焦点 HUD 变化回调（HUD_EscMenu.PlayerController_FocusHUD_Listenner, ref string hud）
+    HUD_EscMenu_FocusHUDListenner: 0xB062B0,
+    // 焦点 HUD 名字符串字面量（stringliteral 全局槽）
+    Str_EscMenu: 0xE278E0,
+    Str_ExitMsgWnd: 0xE27D5C
   };
 
   var OFF = {
@@ -41,7 +46,11 @@
   };
 
   var state = {
-    enabled: false,
+    enabled: false,          // 用户总开关：所有人机停止行动
+    menuPause: false,        // 《菜单暂停》：按 ESC 呼出游戏菜单时自动暂停
+    inMenu: false,           // 当前焦点 HUD 是否停在游戏暂停菜单（EscMenu / ExitMsgWnd）
+    menuHudRef: null,        // FocusHUD 回调里的 ref string 地址（仅 onEnter→onLeave 期间有效）
+    menuHook: null,
     pendingApply: false,
     applied: false,
     retryTimer: null,
@@ -97,6 +106,9 @@
     }
     state.hooks = [];
     state.hooksInstalled = false;
+    state.menuHook = null;
+    state.menuHudRef = null;
+    state.inMenu = false;
   }
 
   function isExecutable(addr) {
@@ -288,13 +300,96 @@
     }
   }
 
+  // ===== 菜单暂停 =====
+  // 游戏把"当前焦点 HUD"存在 PlayerController.focusHUD 里，按 ESC 呼出暂停菜单时会切到
+  // "EscMenu"（退出确认窗是 "ExitMsgWnd"），关闭时切回原来的 HUD。
+  // HUD_EscMenu.PlayerController_FocusHUD_Listenner(ref string hud) 每次切换都会被调用，
+  // 所以用它当"菜单开关"的信号源，不需要读键盘。
+  function isEscMenuString(strPtr) {
+    if (!strPtr || strPtr.isNull()) return false;
+    try {
+      var mod = getGameAssembly();
+      if (!mod) return false;
+      var esc = mod.base.add(RVA.Str_EscMenu).readPointer();
+      var exitMsg = mod.base.add(RVA.Str_ExitMsgWnd).readPointer();
+      if (esc && !esc.isNull() && strPtr.equals(esc)) return true;
+      if (exitMsg && !exitMsg.isNull() && strPtr.equals(exitMsg)) return true;
+      // 兜底：万一焦点名是拼接出来的新字符串，直接比对内容（il2cpp String: +0xC 长度, +0xE UTF-16）
+      var len = strPtr.add(0xC).readS32();
+      if (len > 0 && len <= 64) {
+        var text = strPtr.add(0xE).readUtf16String(len);
+        return text === 'EscMenu' || text === 'ExitMsgWnd';
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  function installMenuPauseHook(mod) {
+    if (state.menuHook) return true;
+    var addr = mod.base.add(RVA.HUD_EscMenu_FocusHUDListenner);
+    if (!isExecutable(addr)) {
+      sendLog('warn', '菜单暂停 hook skipped; address is not executable: ' + safeString(addr));
+      return false;
+    }
+    try {
+      state.menuHook = Interceptor.attach(addr, {
+        onEnter: function (args) {
+          // args[1] 是 ref string（string* 的地址），onLeave 结束前读取有效
+          state.menuHudRef = args[1];
+        },
+        onLeave: function () {
+          try {
+            var ref = state.menuHudRef;
+            state.menuHudRef = null;
+            if (!ref || ref.isNull()) return;
+            var inMenu = isEscMenuString(ref.readPointer());
+            if (inMenu === state.inMenu) return;
+            state.inMenu = inMenu;
+            sendLog('info', '菜单状态: ' + (inMenu ? '已打开' : '已关闭'));
+            if (state.menuPause || state.enabled) {
+              syncPause(inMenu ? 'menu_opened' : 'menu_closed');
+            }
+          } catch (_) {}
+        }
+      });
+      state.hooks.push(state.menuHook);
+      sendLog('info', '菜单暂停 hook installed (HUD_EscMenu.FocusHUD_Listenner)');
+      return true;
+    } catch (e) {
+      state.menuHook = null;
+      sendLog('warn', '菜单暂停 hook install failed: ' + (e && e.message ? e.message : safeString(e)));
+      return false;
+    }
+  }
+
+  // 最终是否应该暂停：总开关打开，或《菜单暂停》打开且菜单正在显示。
+  function desiredPause() {
+    return !!state.enabled || (!!state.menuPause && !!state.inMenu);
+  }
+
+  // 把期望状态写进 Bot.stopAllBot（keepUserState：不动用户总开关的语义）
+  function syncPause(reason) {
+    var want = desiredPause();
+    var result = writeStopAllBot(want, { keepUserState: true });
+    state.lastApplyReason = reason || 'sync_pause';
+    if (result.ok) {
+      state.pendingApply = false;
+      state.applied = want;
+      clearRoomReadyRetry();
+    } else {
+      state.pendingApply = want;
+      state.applied = false;
+    }
+    return result;
+  }
+
   function triggerRoomReadyApply(reason, force) {
     // 对局内：ModeBase.Update 只在房间/对局内跑，所以只要它还在被调用，就说明在看门狗的有效区间内
     if (!watch.inRoom) {
       watch.inRoom = true;
       watch.dumped = false;        // 新的一局允许再报一次卡死
     }
-    if (!state.enabled) return;
+    if (!desiredPause()) return;
     var now = Date.now();
     // P1：失败态（pendingApply=true）原来会绕过限频，导致 ModeBase.Update / Bot.Update 每帧都跑完整解析链；统一最小间隔
     var minInterval = (state.applied && !state.pendingApply) ? 1000 : 500;
@@ -313,7 +408,8 @@
   function clearRoomState(reason) {
     state.roomGeneration += 1;
     state.applied = false;
-    state.pendingApply = !!state.enabled;
+    state.pendingApply = desiredPause();
+    state.inMenu = false;          // 换局时焦点 HUD 一定不是旧的暂停菜单
     state.lastApplyReason = reason || 'room_destroyed';
     state.lastRoomReadyApplyAt = 0;
     watch.inRoom = false;          // 离开对局后不要再判定"主线程卡死"（ModeBase.Update 本来就不跑）
@@ -349,6 +445,9 @@
       onEnter: function () { clearRoomState('GameManager.OnDestroy'); }
     })) installed += 1;
 
+    // 菜单暂停用的焦点 HUD 回调（与 Bot 读写同一批 Hook 生命周期）
+    installMenuPauseHook(mod);
+
     state.hooksInstalled = installed > 0;
     if (!state.hooksInstalled) {
       state.lastError = 'no room-ready hooks installed';
@@ -358,26 +457,15 @@
   }
 
   function applyEnabledState(reason) {
-    if (!state.enabled) {
+    // 目标值由「总开关」和「菜单暂停 + 当前菜单状态」共同决定
+    if (!desiredPause()) {
       state.pendingApply = false;
       state.applied = false;
       state.lastApplyReason = reason || 'disabled';
       clearRoomReadyRetry();
       return { ok: true, enabled: false, pendingApply: false, applied: false };
     }
-
-    var result = writeStopAllBot(true);
-    state.lastApplyReason = reason || 'apply_enabled_state';
-    if (result.ok) {
-      state.pendingApply = false;
-      state.applied = true;
-      clearRoomReadyRetry();
-      return result;
-    }
-
-    state.pendingApply = true;
-    state.applied = false;
-    return result;
+    return syncPause(reason || 'apply_enabled_state');
   }
 
   function startRoomReadyRetry(reason) {
@@ -386,7 +474,7 @@
     if (state.retryTimer !== null) return;
 
     state.retryTimer = setInterval(function () {
-      if (!state.enabled) {
+      if (!desiredPause()) {
         clearRoomReadyRetry();
         return;
       }
@@ -399,7 +487,7 @@
       }
       var result = applyEnabledState('room_ready_retry');
       if (result.ok) {
-        sendLog('info', 'room-ready retry applied Bot.stopAllBot = true');
+        sendLog('info', 'room-ready retry applied Bot.stopAllBot = paused');
       } else if (state.retryCount === 1 || state.retryCount % 10 === 0) {
         sendLog('warn', 'waiting for Bot.stopAllBot to become writable: ' + (result.msg || 'unknown'));
       }
@@ -570,7 +658,7 @@
     };
   }
 
-  function writeStopAllBot(paused) {
+  function writeStopAllBot(paused, opts) {
     var resolved = resolveStopAllBot();
     if (!resolved.ok) return resolved;
 
@@ -581,7 +669,7 @@
     }
 
     if (current === target) {
-      state.enabled = paused;
+      if (!(opts && opts.keepUserState)) state.enabled = paused;
       state.applied = paused;
       state.pendingApply = false;
       state.lastError = null;
@@ -602,7 +690,7 @@
       return { ok: false, msg: state.lastError || 'failed to write Bot.stopAllBot' };
     }
 
-    state.enabled = paused;
+    if (!(opts && opts.keepUserState)) state.enabled = paused;
     state.applied = paused;
     state.pendingApply = false;
     state.lastError = null;
@@ -620,7 +708,32 @@
   }
 
   function applyConfig(config) {
-    return { ok: true, config: config || {} };
+    var c = config || {};
+    if (Object.prototype.hasOwnProperty.call(c, 'menu_pause')) {
+      var next = !!c.menu_pause;
+      if (next !== state.menuPause) {
+        state.menuPause = next;
+        sendLog('info', '菜单暂停 = ' + (next ? '开' : '关'));
+      }
+      if (state.menuPause) {
+        // 只勾了菜单暂停、总开关没开时也要装 Hook
+        installRoomReadyHooks();
+      }
+      if (state.menuPause || state.enabled) {
+        syncPause('config.menu_pause');
+      } else {
+        detachRoomReadyHooks();
+        // 关掉菜单暂停后要恢复人机（之前可能是为菜单暂停写的 true）
+        if (state.applied) writeStopAllBot(false);
+      }
+    }
+    return {
+      ok: true,
+      config: c,
+      enabled: state.enabled,
+      menuPause: state.menuPause,
+      inMenu: state.inMenu
+    };
   }
 
   rpc.exports = {
@@ -628,7 +741,7 @@
       state.enabled = true;
       sendStatus('bot_pause', true);
       installRoomReadyHooks();
-      var result = applyEnabledState('enable');
+      var result = syncPause('enable');
       if (!result.ok) startRoomReadyRetry('enable');
       sendLog(result.ok ? 'success' : 'warn', result.msg || safeString(result));
       return result;
@@ -636,12 +749,18 @@
 
     disable: function () {
       clearRoomReadyRetry();
-      detachRoomReadyHooks();
       state.enabled = false;
       sendStatus('bot_pause', false);
       state.pendingApply = false;
       state.applied = false;
-      var result = writeStopAllBot(false);
+      var result;
+      if (state.menuPause) {
+        // 菜单暂停还开着：保留 Hook，按当前菜单状态合成（菜单关着就恢复人机）
+        result = syncPause('disable');
+      } else {
+        detachRoomReadyHooks();
+        result = writeStopAllBot(false);
+      }
       sendLog(result.ok ? 'info' : 'error', result.msg || safeString(result));
       return result;
     },
@@ -654,6 +773,8 @@
       result.hooksInstalled = state.hooksInstalled;
       result.roomGeneration = state.roomGeneration;
       result.lastApplyReason = state.lastApplyReason;
+      result.menuPause = state.menuPause;
+      result.inMenu = state.inMenu;
       return result;
     },
 
@@ -672,6 +793,7 @@
       state.applied = false;
       var result = writeStopAllBot(false);
       state.enabled = false;
+      state.menuPause = false;
       if (result.ok) sendLog('info', 'cleanup restored Bot.stopAllBot = false');
       else sendLog('warn', 'cleanup failed: ' + (result.msg || 'unknown'));
       return result;
