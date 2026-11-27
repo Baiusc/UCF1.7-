@@ -1,0 +1,37 @@
+{
+  "feature_id": "esc_menu_fix",
+  "canonical_id": "esc_menu_fix",
+  "display_name": "ESC 关闭暂停菜单",
+  "category": "game_test",
+  "tab": "game_test_tab",
+  "tab_title": "游戏测试",
+  "tab_order": 70,
+  "order": 1,
+  "desc": "游戏失焦后暂停菜单卡住时，再按一次 ESC 等价点击菜单里的「取消」。",
+  "script": "script.js",
+  "runtime": {
+    "type": "plugin_script"
+  },
+  "layout": {
+    "card_type": "simple",
+    "columnspan": 1
+  },
+  "controls": [],
+  "config": {},
+  "rpc": [
+    "arm",
+    "closeMenu",
+    "status",
+    "cleanup"
+  ],
+  "lifecycle": {
+    "cleanup": true,
+    "restore": false
+  },
+  "ui": {
+    "visible": false
+  },
+  "source": {
+    "runtime_script_js": "features/00_esc_menu_fix/script.js"
+  }
+}
