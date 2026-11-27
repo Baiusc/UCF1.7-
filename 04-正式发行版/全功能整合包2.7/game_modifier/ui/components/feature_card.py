@@ -19,6 +19,7 @@ class FeatureCardBuilder:
         title_color=None,
         switch_text="",
         rowspan=1,
+        show_switch=True,
     ):
         feature_id = manifest["feature_id"]
         bg_color = "transparent"
@@ -49,6 +50,16 @@ class FeatureCardBuilder:
 
         slider_label_ref = None
         if slider_callback and slider_var and slider_range:
+            # 单位由 manifest 的 slider control 决定（射速是 x、板甲减伤是 %）
+            slider_control = next(
+                (
+                    item
+                    for item in (manifest.get("controls") or [])
+                    if item.get("type") == "slider"
+                ),
+                {},
+            )
+            suffix = str(slider_control.get("suffix", "x") or "")
             slider = ctk.CTkSlider(
                 top_frame,
                 from_=slider_range[0],
@@ -61,25 +72,29 @@ class FeatureCardBuilder:
             slider.pack(side="left", padx=4)
             slider_label_ref = ctk.CTkLabel(
                 top_frame,
-                text=f"{slider_var.get()}x",
+                text=f"{float(slider_var.get()):.1f}{suffix}",
                 font=("Microsoft YaHei", 11),
                 text_color=text_color,
-                width=28,
+                width=28 if len(suffix) <= 1 else 46,
             )
             slider_label_ref.pack(side="left")
             slider_var.trace_add(
                 "write",
-                lambda *args: slider_label_ref.configure(text=f"{slider_var.get():.1f}x"),
+                lambda *args: slider_label_ref.configure(
+                    text=f"{float(slider_var.get()):.1f}{suffix}"
+                ),
             )
 
-        switch = ctk.CTkSwitch(
-            top_frame,
-            text=switch_text,
-            font=("Microsoft YaHei", 12),
-            width=50,
-            command=lambda: self.callbacks["toggle"](feature_id),
-        )
-        switch.pack(side="right", padx=6)
+        switch = None
+        if show_switch:
+            switch = ctk.CTkSwitch(
+                top_frame,
+                text=switch_text,
+                font=("Microsoft YaHei", 12),
+                width=50,
+                command=lambda: self.callbacks["toggle"](feature_id),
+            )
+            switch.pack(side="right", padx=6)
 
         ctk.CTkLabel(
             frame,

@@ -81,7 +81,9 @@ class ActionRouter:
         self._schedule_save()
 
         if self._is_connected() and (
-            self._state.get(feature_id, False) or feature_id == "esp_box"
+            self._state.get(feature_id, False)
+            or feature_id == "esp_box"
+            or self._is_live_config(feature_id, key)
         ):
             def background():
                 try:
@@ -131,12 +133,57 @@ class ActionRouter:
             if manifest.get("lifecycle", {}).get("restore", True) is False:
                 continue
             self.action(feature_id, "enable")
+        self._restore_live_configs()
         for feature_id in self._state:
             self._update_switch(feature_id)
+
+    def _restore_live_configs(self):
+        """重连后把「总开关关闭也生效」的配置项补发一次。
+
+        例如金刚不坏的板甲减伤、人机暂停的菜单暂停：它们持久化在配置里，
+        但功能开关是关的，restore_enabled 不会 enable 它们；不补发就会出现
+        「界面显示 50%，游戏里按原版运行」。
+        """
+        for feature in self._registry.all():
+            manifest = feature.manifest
+            feature_id = manifest.get("feature_id")
+            if not feature_id:
+                continue
+            live_keys = [
+                control.get("key")
+                for control in manifest.get("controls", [])
+                if control.get("live_when_disabled") and control.get("key")
+            ]
+            if not live_keys:
+                continue
+            config = self._config.get(feature_id) or {}
+            payload = {key: config[key] for key in live_keys if key in config}
+            if not payload:
+                continue
+
+            def background(fid=feature_id, data=payload):
+                try:
+                    self._feature_service.set_config(fid, data)
+                except Exception as exc:
+                    self._log(f"⚠ 实时配置恢复失败: {fid}: {exc}")
+
+            self._run_in_background(background)
 
     def _manifest(self, feature_id):
         feature = self._registry.get(feature_id)
         return feature.manifest if feature else {"feature_id": feature_id}
+
+    def _is_live_config(self, feature_id, key):
+        """总开关关闭时仍需实时下发的配置项（manifest control 标记 live_when_disabled）。
+
+        典型场景：「板甲减伤」「菜单暂停」这类附加效果本身独立生效，
+        不应该因为卡片总开关没开就只落盘、不下发给游戏。
+        """
+        manifest = self._manifest(feature_id)
+        for control in manifest.get("controls", []):
+            if control.get("key") == key and control.get("live_when_disabled"):
+                return True
+        return False
 
     @staticmethod
     def _action_meta(manifest, action):
